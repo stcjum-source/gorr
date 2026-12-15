@@ -1205,27 +1205,208 @@ function cardMerchant(line){
   return s.replace(/\s+/g,' ').trim();
 }
 function isCardNameLine(l){return /(동백전|체크카드|BC\s*바로\s*ZONE|현대카드|토스뱅크\s*체크|쿠팡\s*와우\s*카드|와우\s*카드|K-?패스\(신용\))/.test(l)&&/[가-힣A-Za-z]/.test(l);}
+// 카드앱 영수증에 흔한 UI 문구(포인트·할인·할부·배너 등). 상호명 후보에서 제외한다.
+// 부분 일치가 아니라 "줄 전체가 UI 문구로만 구성됐는지"를 구조화된 패턴으로 검사해야 한다.
+// 단순 포함검사(혜택/적립/할인 등 단어 포함 여부)는 "우대정육점"·"혜택약국"·"제휴병원"처럼
+// 흔한 단어가 들어간 실제 상호명까지 통째로 걸러내는 과잉 차단을 일으킨다.
+const CARD_CHROME_PATTERNS=[
+  /^[0-9A-Za-z]*\s*포인트\s*(적립|사용|차감|지급)?$/,
+  /^마일리지\s*(적립|사용|차감)?$/,
+  /^할부\s*\d*\s*개월?$/,
+  /^일시불$/,
+  /^무이자\s*할부$/,
+  /^적립\s*예정$/,
+  /^캐시백\s*(적립|지급)?$/,
+  /^(즉시|제휴|통신비)?\s*할인$/,
+  /^쿠폰\s*(사용|적용)?$/,
+  /^혜택\s*(적용|안내)?$/,
+  /^이벤트\s*혜택$/,
+  /^(스탬프|리워드)\s*(적립|지급)?$/,
+  /^간편결제$/,
+];
+function isCardAppChromeLine(l){
+  const s=String(l||'').trim();
+  if(!s)return false;
+  return CARD_CHROME_PATTERNS.some(re=>re.test(s));
+}
+// "가)   대한의원        -60,200원"처럼 상호명과 금액이 한 줄에 같이 찍힌 포맷에서
+// 아이콘 OCR 오인식으로 생긴 짧은 머리글자(1~3자 + 넓은 공백)를 떼고 상호명만 남긴다.
+function stripIconNoise(s){
+  const t=String(s||'').trim();
+  const m=t.match(/^(.{1,3}?)\s{2,}(.+)$/);
+  return (m?m[2]:t).trim();
+}
+// 상단 달력 그리드(요일 라벨 줄 + 그 아래 날짜 숫자 줄)에서 "요일 → 일자" 매핑을 복구한다.
+// OCR이 날짜 숫자 자체를 깨뜨려 "31일 토요일"이 "NL 토요일"처럼 숫자 없이 읽히는 경우,
+// 이 맵으로 요일 글자만으로도 날짜를 되찾는다.
+const WEEKDAYS=['일','월','화','수','목','금','토'];
+function buildWeekdayDayMap(lines){
+  for(let i=0;i<lines.length-1;i++){
+    // 케이스 1: 요일 7개가 한 줄에 공백으로 나란히("일 월 화 수 목 금 토")
+    const toks=lines[i].trim().split(/\s+/);
+    if(toks.length>=5&&toks.length<=7){
+      // 마지막 몇 글자가 요일과 일치하는지(OCR 노이즈로 앞쪽 몇 개가 틀릴 수 있음, 특히 '금'→'a' 오인식)
+      const matched=toks.map((t,idx)=>{const pos=WEEKDAYS.length-(toks.length-idx);return pos>=0&&t.length===1?pos:-1;});
+      const realHits=toks.filter((t,idx)=>matched[idx]>=0&&WEEKDAYS[matched[idx]]===t).length;
+      if(realHits>=3){
+        const next=(lines[i+1]||'').trim().split(/\s+/);
+        if(next.length===toks.length&&next.every(n=>/^\d{1,2}$/.test(n))){
+          const map={};
+          toks.forEach((t,idx)=>{const pos=matched[idx];if(pos>=0)map[WEEKDAYS[pos]]=Number(next[idx]);});
+          if(Object.keys(map).length>=3)return map;
+        }
+      }
+    }
+    // 케이스 2: 요일이 한 줄에 하나씩 연속으로(앱 달력 그리드), 그 다음 날짜 숫자도 한 줄에 하나씩 연속
+    if(WEEKDAYS.includes(lines[i].trim())){
+      let j=i,wds=[];
+      while(j<lines.length&&WEEKDAYS.includes(lines[j].trim())&&wds.length<7){wds.push(lines[j].trim());j++;}
+      if(wds.length>=5){
+        let k=j,days=[];
+        while(k<lines.length&&/^\d{1,2}$/.test(lines[k].trim())&&days.length<wds.length){days.push(Number(lines[k].trim()));k++;}
+        if(days.length===wds.length){
+          const map={};wds.forEach((w,idx)=>{map[w]=days[idx];});
+          if(Object.keys(map).length>=3)return map;
+        }
+      }
+    }
+  }
+  return null;
+}
+// 상단 요약 줄(날짜 숫자 줄 + 그 아래 일별 합계 줄)에서 "일자 → 그날 지출 합계"를 읽어
+// OCR이 금액 앞자리를 빠뜨리는 실수(예: 255,390원→25,390원)를 교차검증으로 잡아낸다.
+// 날짜 숫자가 한 줄에 공백으로 나란히 찍히는 경우와, 한 줄에 하나씩(여러 줄 연속) 찍히는
+// 경우 둘 다 지원한다.
+function buildDayTotalMap(lines){
+  const moneyLineRe=/^(?:[+-]?[\d,]{3,}원?\s*){3,}$/;
+  for(let i=0;i<lines.length;i++){
+    // 케이스 1: 한 줄에 날짜 여러 개(공백 구분)
+    const toks=lines[i].trim().split(/\s+/);
+    if(toks.length>=5&&toks.length<=7&&toks.every(t=>/^\d{1,2}$/.test(t))){
+      const totals=(lines[i+1]||'').trim().split(/\s+/);
+      if(totals.length===toks.length&&totals.every(t=>/^[+-]?[\d,]{3,}원?$/.test(t))){
+        const map={};
+        toks.forEach((d,idx)=>{const n=Number(String(totals[idx]).replace(/[^\d]/g,''));if(n)map[Number(d)]=n;});
+        if(Object.keys(map).length>=3)return map;
+      }
+    }
+    // 케이스 2: 날짜 숫자가 한 줄에 하나씩 연속으로 나열(5~7줄), 그 다음 금액들이 한 줄에 모여있음
+    if(/^\d{1,2}$/.test(lines[i].trim())){
+      let j=i,days=[];
+      while(j<lines.length&&/^\d{1,2}$/.test(lines[j].trim())&&days.length<7){days.push(Number(lines[j].trim()));j++;}
+      if(days.length>=5&&moneyLineRe.test((lines[j]||'').trim())){
+        const totals=lines[j].trim().split(/\s+/);
+        if(totals.length===days.length){
+          const map={};
+          days.forEach((d,idx)=>{const n=Number(String(totals[idx]).replace(/[^\d]/g,''));if(n)map[d]=n;});
+          if(Object.keys(map).length>=3)return map;
+        }
+      }
+    }
+  }
+  return null;
+}
 function parseCardApp(lines,defaultMonth){
   const out=[];let skipped=0,month=defaultMonth+1,day=null;
   for(const l of lines){const m=l.match(/(?:^|\s)(1[0-2]|[1-9])\s*월(?:\s|$|[▶>▷▸)])/);if(m){month=Number(m[1]);break;}}
+  const dayHeaderRe=/^(\d{1,2})\s*일\s*(월|화|수|목|금|토|일)요일/;
+  const looseDayHeaderRe=/(월|화|수|목|금|토|일)요일/;
+  const weekdayDayMap=buildWeekdayDayMap(lines);
+  const dayTotalMap=buildDayTotalMap(lines);
   for(let i=0;i<lines.length;i++){
-    const dh=lines[i].match(/^(\d{1,2})\s*일\s*(월|화|수|목|금|토|일)요일/);
+    const dh=lines[i].match(dayHeaderRe);
     if(dh){day=Number(dh[1]);continue;}
+    // 날짜 숫자가 OCR로 깨진 헤더("NL 토요일" 등)는 요일 글자만으로 달력 그리드에서 복구한다.
+    const loose=lines[i].match(looseDayHeaderRe);
+    if(loose&&weekdayDayMap&&weekdayDayMap[loose[1]]!=null&&!isCardNameLine(lines[i])){day=weekdayDayMap[loose[1]];continue;}
+
     if(!isCardNameLine(lines[i]))continue;
+    // 연속으로 카드명 줄이 두 번 나오면(같은 거래에 카드 종류가 중복 인쇄된 경우) 두 번째는
+    // 새 거래의 앵커가 아니라 직전 거래의 부가 줄이므로 건너뛴다.
+    if(isCardNameLine(lines[i-1]||''))continue;
     if(/취소/.test(lines[i])){skipped++;continue;}
-    let amt=0;
+    let amt=0,amtIdx=-1,inlineName='';
+    // 일반 레이아웃: 상호명 → 금액 → 카드명(이 줄, 앵커). 다음 거래의 상호명 줄을 만나면 경계로 멈춘다.
     for(let j=i-1;j>=0&&j>=i-4;j--){
-      if(/^(\d{1,2})\s*일\s*(월|화|수|목|금|토|일)요일/.test(lines[j]))break;
+      if(dayHeaderRe.test(lines[j]))break;
       if(isCardNameLine(lines[j]))break;
-      const a=lineAmount(lines[j]);if(a){amt=a.amt;break;}
+      const a=lineAmount(lines[j]);
+      if(a){amt=a.amt;amtIdx=j;inlineName=stripIconNoise(lines[j].replace(a.raw,''));break;}
       // '원' 없는 금액(해외결제 등: "-33,835") 대비: 가장 가까운 콤마 숫자(1,000+)
-      const b=lines[j].match(/(?:^|[^\d])(\d{1,3}(?:,\d{3})+)(?!\d)/);if(b){amt=Number(b[1].replace(/,/g,''));break;}
+      const b=lines[j].match(/(?:^|[^\d])(\d{1,3}(?:,\d{3})+)(?!\d)/);
+      if(b){amt=Number(b[1].replace(/,/g,''));amtIdx=j;inlineName=stripIconNoise(lines[j].replace(b[0],''));break;}
     }
-    const name=cardMerchant(lines[i]);
+    // 로고형 레이아웃(쿠팡 등): 상호명 → 로고 → 카드명(이 줄, 앵커) → 금액.
+    // 다음 거래가 "상호명→카드명" 순서로 바로 이어질 수 있으므로, 중간에 다른 상호명 후보(한글/영문
+    // 텍스트이면서 노이즈가 아닌 줄)가 끼면 그 거래로 넘어간 것으로 보고 금액을 가져오지 않는다.
+    // OCR이 "카드명 → 다음 날짜 헤더 → 금액" 순으로 한 줄을 흘려보내는 경우(이 거래의 날짜가 이미
+    // 확정된 뒤, 다음 날의 헤더 텍스트가 먼저 읽히고 금액이 그 뒤에 떠내려오는 경우)가 있다.
+    // 이때 'day'는 갱신하지 않고(메인 루프가 그 줄에 도달했을 때 자연스럽게 갱신됨) 날짜 헤더 한 줄만
+    // 건너뛰어 금액을 계속 찾는다. 이미 'day'가 확정돼 있을 때만 허용해 날짜를 알 수 없는 거래에
+    // 엉뚱한 금액을 붙이지 않는다.
+    // 금액을 찾기 전에 먼저 그 줄 자체에 금액이 같이 있는지(상호명+금액 한 줄 포맷) 확인한다 —
+    // 그래야 "다음 거래의 상호명으로 보임" 판정보다 먼저 같은 줄의 금액을 잡아낼 수 있다.
+    if(!amt){
+      let extra=0,daySkipUsed=false;
+      for(let j=i+1;j<lines.length&&j<=i+2+extra;j++){
+        if(dayHeaderRe.test(lines[j])){
+          if(daySkipUsed||!day)break;
+          daySkipUsed=true;extra++;continue;
+        }
+        if(isCardNameLine(lines[j]))break;
+        const candidate=lines[j].trim();
+        if(candidate&&isCardAppChromeLine(candidate)){extra++;continue;} // 영수증 배너(쿠폰 사용 등)는 건너뛰고 계속 탐색
+        const a=lineAmount(lines[j]);
+        if(a){amt=a.amt;amtIdx=j;inlineName=stripIconNoise(lines[j].replace(a.raw,''));break;}
+        if(candidate&&!isKakaoNoiseLine(candidate)&&/[가-힣A-Za-z]/.test(candidate))break; // 다음 거래의 상호명으로 보임
+      }
+    }
+    let name=cardMerchant(lines[i]);
+    if(!name&&inlineName&&/[가-힣A-Za-z]/.test(inlineName)&&!isJunkLine(inlineName)&&!isCardAppChromeLine(inlineName)&&!isCardNameLine(inlineName))name=inlineName;
+    if(!name){
+      const searchFrom=(amtIdx>=0&&amtIdx<i)?amtIdx:i;
+      for(let j=searchFrom-1;j>=0&&j>=searchFrom-3;j--){
+        if(dayHeaderRe.test(lines[j]))break;
+        if(isCardNameLine(lines[j]))break;
+        if(lineAmount(lines[j]))break;
+        const candidate=lines[j].trim();
+        if(!candidate)continue;
+        if(isJunkLine(candidate)||isCardAppChromeLine(candidate))break; // 영수증 UI 문구를 상호명으로 오인하지 않음
+        if(isKakaoNoiseLine(candidate))continue; // coupang/pay 같은 로고·말머리 줄은 건너뛰고 계속 탐색
+        if(/[가-힣A-Za-z]/.test(candidate)){name=candidate;break;}
+      }
+    }
     if(!amt||!day||!name){skipped++;continue;}
     const date=mkDate(YEAR,month,day);
     if(!date){skipped++;continue;}
     out.push(mkItem(date,name,amt,'expense'));
+  }
+  // 상단 일별 합계와 교차검증: 그 날 거래가 1건뿐인데 합계가 OCR 결과와 다르고, 인식된 금액이
+  // 합계의 뒷자리와 일치하면(앞자리 숫자 하나가 통째로 누락된 전형적 OCR 실수) 합계로 보정한다.
+  if(dayTotalMap){
+    const byDay={};
+    out.forEach(it=>{const d=Number(it.date.slice(8,10));(byDay[d]=byDay[d]||[]).push(it);});
+    Object.keys(byDay).forEach(d=>{
+      const items=byDay[d],total=dayTotalMap[Number(d)];
+      if(!total)return;
+      const sum=items.reduce((s,it)=>s+it.amt,0);
+      if(sum===total)return;
+      const diff=total-sum;
+      // 거래 금액 문자열 중 한 자리가 OCR에서 통째로 빠진 경우(앞/중간/뒤 어디든)를 찾는다:
+      // 숫자 한 자리를 아무 위치에나 끼워 넣어서 합계 차이(diff)를 정확히 설명하면 그걸로 보정한다.
+      let fix=null,fixedAmt=null;
+      outer:
+      for(const it of items){
+        const a=String(it.amt);
+        for(let pos=0;pos<=a.length;pos++){
+          for(let d2=(pos===0?1:0);d2<=9;d2++){
+            const candidate=Number(a.slice(0,pos)+d2+a.slice(pos));
+            if(candidate-it.amt===diff){fix=it;fixedAmt=candidate;break outer;}
+          }
+        }
+      }
+      if(fix)fix.amt=fixedAmt;
+    });
   }
   return {items:out,skipped};
 }
@@ -1256,19 +1437,54 @@ function parseSamsung(lines){
   const out=[];let skipped=0;
   const dates=[];
   lines.forEach((l,i)=>{const dt=parseAnyDate(l,YEAR);if(dt&&mkDate(dt.y,dt.m,dt.d))dates.push({i,dt});});
-  for(let k=0;k<dates.length;k++){
-    const {i,dt}=dates[k],prev=k?dates[k-1].i:-1,next=k+1<dates.length?dates[k+1].i:lines.length;
-    const merchant=samsungMerchantBefore(lines,i,prev),name=merchant.name;
-    let amount=merchant.amount||null,amountIdx=merchant.amount?merchant.index:-1;
-    // 일반 순서: 상호명 → 금액 → 날짜. 현재 상호명보다 앞의 잔액/이전 거래 금액은 보지 않는다.
-    for(let j=i-1;j>merchant.index;j--){const a=samsungLooseAmount(lines[j]);if(a){amount=a;amountIdx=j;break;}}
-    // 실제 Google Vision 순서: 상호명 → 날짜 → 결제방식 → 금액
-    if(!amount){for(let j=i+1;j<next;j++){const a=samsungLooseAmount(lines[j]);if(a){amount=a;amountIdx=j;break;}}}
-    const around=lines.slice(Math.max(prev+1,merchant.index),Math.min(next,Math.max(i,amountIdx)+4)).join(' ');
-    if(!name||!amount||amount.sign==='+'||isCancelled(around)||isNonExpense(around)){skipped++;continue;}
-    const date=mkDate(dt.y,dt.m,dt.d);
+  const claimedAmounts=new Set(); // OCR이 여러 거래의 금액을 뒤쪽에 몰아서 반환할 때, 앞선 거래가 이미
+  // 가져간 금액을 다음 거래가 다시 가져가지 않도록 전역으로 추적한다.
+  const anchors=dates.map((d,k)=>({...d,prev:k?dates[k-1].i:-1,next:k+1<dates.length?dates[k+1].i:lines.length}));
+  const merchants=anchors.map(a=>samsungMerchantBefore(lines,a.i,a.prev));
+  const resolved=anchors.map(()=>({amount:null,amountIdx:-1}));
+  // 상호명 2개 이상이 자기 금액 없이 연속으로 나온 뒤(예: 상호명1→상호명2→날짜2) 그 금액들이
+  // 뒤쪽 한 구간에 몰려서 나오는 경우가 있다. 이때 금액들은 밀린 순서(오래된 미해결 거래가
+  // 먼저) 그대로 등장하므로, "아직 금액을 못 찾은 거래" 큐에 쌓아뒀다가 나중에 금액이 여러 개
+  // 발견되면 가장 오래 기다린 거래부터 순서대로 나눠주고, 마지막 하나만 현재 거래 자신이 갖는다.
+  const pendingQueue=[];
+  anchors.forEach((a,k)=>{
+    const merchant=merchants[k];
+    let amount=null,amountIdx=-1;
+    if(merchant.amount&&!claimedAmounts.has(merchant.index)){amount=merchant.amount;amountIdx=merchant.index;}
+    if(!amount){
+      for(let j=a.i-1;j>merchant.index;j--){const x=samsungLooseAmount(lines[j]);if(x&&!claimedAmounts.has(j)){amount=x;amountIdx=j;break;}}
+    }
+    if(amount){resolved[k]={amount,amountIdx};claimedAmounts.add(amountIdx);return;}
+    // 자기 구간(바로 다음 날짜 줄 전까지) 안에서만 찾는다. 다른 거래의 구간을 넘어가지 않으므로
+    // 전혀 무관한 뒤쪽 거래의 금액을 가로챌 위험이 없다. 미해결 대기열 길이+1개까지만 모은다
+    // (대기 중인 거래들 몫 + 자기 몫).
+    const found=[];
+    for(let j=a.i+1;j<a.next&&found.length<pendingQueue.length+1;j++){
+      const x=samsungLooseAmount(lines[j]);
+      if(x&&!claimedAmounts.has(j))found.push({amount:x,amountIdx:j});
+    }
+    if(!found.length){pendingQueue.push(k);return;}
+    while(found.length>1&&pendingQueue.length){
+      const owner=pendingQueue.shift(),f=found.shift();
+      resolved[owner]={amount:f.amount,amountIdx:f.amountIdx};claimedAmounts.add(f.amountIdx);
+    }
+    const self=found.shift();
+    if(self){resolved[k]={amount:self.amount,amountIdx:self.amountIdx};claimedAmounts.add(self.amountIdx);}
+    else pendingQueue.push(k);
+  });
+  anchors.forEach((a,k)=>{
+    const merchant=merchants[k],name=merchant.name,{amount,amountIdx}=resolved[k];
+    // FIFO로 다른 구간의 금액을 빌려온 경우 amountIdx가 자신의 a.next를 넘어설 수 있다.
+    // 취소/환불 표시는 금액이 실제로 있는 줄 주변에 나타나므로, 범위 상한을 자신의 구간이
+    // 아니라 amountIdx 기준으로 잡아야 그 주변 텍스트를 놓치지 않는다. 다만 자기 구간(a.next)
+    // 안에서 끝났다면 절대 다음 거래의 날짜·상호명·취소 문구까지 넘겨보면 안 된다(다음 거래의
+    // "결제 취소"를 자신의 취소로 오인하는 사고 방지).
+    const aroundEnd=amountIdx>=0?(amountIdx<a.next?Math.min(amountIdx+4,a.next):amountIdx+4):a.next;
+    const around=lines.slice(Math.max(a.prev+1,merchant.index),aroundEnd).join(' ');
+    if(!name||!amount||amount.sign==='+'||isCancelled(around)||isNonExpense(around)){skipped++;return;}
+    const date=mkDate(a.dt.y,a.dt.m,a.dt.d);
     out.push(mkItem(date,name,amount.amt,'expense'));
-  }
+  });
   return {items:out,skipped};
 }
 const KAKAO_DAY_RE=/^(\d{1,2})일\s*(월|화|수|목|금|토|일)요일/;
@@ -1347,8 +1563,18 @@ function parseKakao(lines,defaultMonth){
   // '오늘'은 화면에 실제 날짜가 없으므로, 이 달이 진짜 이번 달일 때만 오늘 날짜로 확정한다.
   // (거래가 없는 날은 헤더 자체가 없어 '가장 가까운 다음 헤더+1'로는 날짜를 추정할 수 없다.)
   const now=new Date(),todayDay=(now.getFullYear()===YEAR&&now.getMonth()+1===month)?now.getDate():null;
+  // 스크린샷 상단(달력 그리드)이 잘려 요일 라벨 줄만 남거나, 날짜 헤더의 숫자가 OCR로 깨지는
+  // 경우("4일 월요일"의 '1' 누락, 카드앱과 같은 증상)에 대비해 요일→일자 맵을 미리 준비해둔다.
+  const weekdayDayMap=buildWeekdayDayMap(lines);
+  const looseWeekdayRe=/^(월|화|수|목|금|토|일)요일(?:\s*([+-]?)\s*([\d,]+)\s*원)?/;
   const days=[];lines.forEach((line,i)=>{
     const h=kakaoDayHeader(line);if(h){days.push({...h,i});return;}
+    const loose=String(line||'').trim().match(looseWeekdayRe);
+    if(loose&&weekdayDayMap&&weekdayDayMap[loose[1]]!=null){
+      const total=loose[3]?Number(loose[3].replace(/,/g,'')):null;
+      days.push({day:weekdayDayMap[loose[1]],outflow:loose[2]==='-'&&Number.isSafeInteger(total)?total:(total===0?0:null),i});
+      return;
+    }
     const today=String(line||'').match(/^오늘\s*([+-]?)\s*([\d,]+)\s*원/);
     if(today&&todayDay){const total=Number(today[2].replace(/,/g,''));days.push({day:todayDay,outflow:Number.isSafeInteger(total)?total:null,i});}
   });

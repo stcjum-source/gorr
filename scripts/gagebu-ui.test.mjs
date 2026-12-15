@@ -219,6 +219,84 @@ check('Money parser rejects non-finite or unsafe OCR amounts', () => {
   assert.equal(parsed.items.length,0);
 });
 
+check('Money parser does not borrow a neighboring transaction amount when two merchant lines precede their own dates', () => {
+  const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
+  const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
+  vm.createContext(context); vm.runInContext(script,context);
+  // 실사용 캡처: OCR이 "상호명1→상호명2→날짜2→금액2→라벨→금액1" 순서로 줄을 섞어 반환한다.
+  // 날짜2(2026.10.23)의 앵커에서 거꾸로 올라가다 금액 없는 "상호명2"를 만나면 멈춰야 하며,
+  // "상호명1"은 건드리지 않고 그 뒤(정방향)에서 자신의 금액(189,992원)을 찾아야 한다.
+  const text=[
+    '가마솥팥칼국수',
+    '-27,051원',
+    '2026.10.24. 오후 12:08:38',
+    '머니+포인트 결제',
+    '리오라여성의원',
+    '2026.10.23. 오전 11:15:50',
+    '주식회사 영하푸드',
+    '2026.10.21. 오후 6:22:19',
+    '189,992원',
+    '머니+포인트 결제',
+    '1,790원',
+    '머니+포인트 결제',
+  ].join(String.fromCharCode(10));
+  const parsed=vm.runInContext(`parseTransactions(${JSON.stringify(text)},9)`,context);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[
+    {date:'2026-10-24',name:'가마솥팥칼국수',amt:27051},
+    {date:'2026-10-23',name:'리오라여성의원',amt:189992},
+    {date:'2026-10-21',name:'주식회사 영하푸드',amt:1790},
+  ]);
+});
+
+check('Money parser amount-borrowing is bounded to the immediately-following segment and cannot steal a distant transaction amount', () => {
+  const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
+  const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
+  vm.createContext(context); vm.runInContext(script,context);
+  // "상호명B"는 자기 구간에도, 바로 다음 구간에도 금액이 없다(진짜로 금액 인식이 실패한 경우).
+  // 그 뒤에 전혀 무관한 "상호명C"의 금액(99,000원)이 있어도, 그건 두 구간 너머이므로
+  // 빌려오면 안 되고 "상호명B" 거래는 그냥 skip해야 한다. "상호명C"는 자기 금액을 그대로 받는다.
+  const text=[
+    '상호명A',
+    '-1,000원',
+    '2026.10.24. 오후 12:00:00',
+    '머니+포인트 결제',
+    '상호명B',
+    '2026.10.23. 오전 11:00:00',
+    '머니+포인트 결제',
+    '상호명C',
+    '2026.10.22. 오전 10:00:00',
+    '-99,000원',
+    '머니+포인트 결제',
+  ].join(String.fromCharCode(10));
+  const parsed=vm.runInContext(`parseTransactions(${JSON.stringify(text)},9)`,context);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[
+    {date:'2026-10-24',name:'상호명A',amt:1000},
+    {date:'2026-10-22',name:'상호명C',amt:99000},
+  ]);
+});
+
+check('Money parser suppresses a FIFO-borrowed amount whose own cancellation marker sits past the owning transactions segment boundary', () => {
+  const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
+  const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
+  vm.createContext(context); vm.runInContext(script,context);
+  // "상호명1"은 자기 구간에 금액이 없어 대기열에 들어간다. "상호명2" 구간에서 금액이 발견되면
+  // 대기 중인 "상호명1"이 그 금액을 받는다. 그런데 그 금액 바로 뒤에 "결제 취소"가 붙어 있다면,
+  // 그 취소 표시는 "상호명2"의 구간(a.next) 밖에 있더라도 실제 금액을 받은 "상호명1"의
+  // 거래로 반드시 반영되어야 한다 — 즉 "상호명1"은 등록되면 안 된다.
+  const text=[
+    '상호명1',
+    '2026.10.24. 오후 12:00:00',
+    '머니+포인트 결제',
+    '상호명2',
+    '2026.10.23. 오전 11:00:00',
+    '머니+포인트 결제',
+    '-5,000원',
+    '결제 취소',
+  ].join(String.fromCharCode(10));
+  const parsed=vm.runInContext(`parseTransactions(${JSON.stringify(text)},9)`,context);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[]);
+});
+
 check('Kakao calendar OCR pairs forward merchant names and classifies incoming transfers', () => {
   const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
   const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
@@ -311,6 +389,94 @@ check('card app detection takes precedence over the Kakao-style calendar shell',
   assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[
     {date:'2026-08-26',name:'가맹점',amt:5100}
   ]);
+});
+
+check('card app detection handles stacked merchant/card-name lines (coupang style)', () => {
+  const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
+  const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
+  vm.createContext(context); vm.runInContext(script,context);
+  const text=['전체 카드','입·출금','10월','31일 토요일','쿠팡','coupang','(신) 쿠팡 와우 카드','-5,500원','하늘약국','-8,980원','부산 동백전 체크카드(후불)','대한의원','-60,200원','부산 동백전 체크카드(후불)'].join(String.fromCharCode(10));
+  const parsed=vm.runInContext(`parseTransactions(${JSON.stringify(text)},9)`,context);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[
+    {date:'2026-10-31',name:'쿠팡',amt:5500},
+    {date:'2026-10-31',name:'하늘약국',amt:8980},
+    {date:'2026-10-31',name:'대한의원',amt:60200},
+  ]);
+});
+
+check('card app forward amount fallback does not cross into the next merchant block', () => {
+  const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
+  const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
+  vm.createContext(context); vm.runInContext(script,context);
+  // 쿠팡 거래는 로고형(금액이 카드명 뒤)이지만 실제로는 금액이 아예 없는 비정상 OCR 손실.
+  // 바로 다음 거래(하늘약국)의 상호명·카드명·금액이 2줄 이내에 있어도 쿠팡에 잘못 붙으면 안 된다.
+  const text=['31일 토요일','쿠팡','coupang','(신) 쿠팡 와우 카드','하늘약국','-8,980원','부산 동백전 체크카드(후불)'].join(String.fromCharCode(10));
+  const parsed=vm.runInContext(`parseTransactions(${JSON.stringify(text)},9)`,context);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[
+    {date:'2026-10-31',name:'하늘약국',amt:8980},
+  ]);
+});
+
+check('card app backward merchant fallback rejects receipt chrome text as a merchant name', () => {
+  const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
+  const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
+  vm.createContext(context); vm.runInContext(script,context);
+  for(const chrome of ['포인트 적립','쿠폰 사용','즉시할인','스탬프 적립','리워드 지급','N포인트 적립','통신비 할인','제휴 할인']){
+    const text=['31일 토요일',chrome,'-5,500원','부산 동백전 체크카드(후불)'].join(String.fromCharCode(10));
+    const parsed=vm.runInContext(`parseTransactions(${JSON.stringify(text)},9)`,context);
+    assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[],`"${chrome}" must not be captured as a merchant name`);
+  }
+});
+
+check('card app backward merchant fallback does not reject real merchant names containing common chrome-like words', () => {
+  const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
+  const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
+  vm.createContext(context); vm.runInContext(script,context);
+  for(const merchant of ['우대정육점','혜택약국','제휴병원']){
+    const text=['31일 토요일',merchant,'-5,500원','부산 동백전 체크카드(후불)'].join(String.fromCharCode(10));
+    const parsed=vm.runInContext(`parseTransactions(${JSON.stringify(text)},9)`,context);
+    assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[
+      {date:'2026-10-31',name:merchant,amt:5500},
+    ],`"${merchant}" must still be captured as a real merchant name`);
+  }
+});
+
+check('card app logo-layout (coupang style) skips a receipt chrome banner between card-name and amount', () => {
+  const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
+  const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
+  vm.createContext(context); vm.runInContext(script,context);
+  for(const chrome of ['쿠폰 사용','즉시할인','스탬프 적립','리워드 지급','통신비 할인','제휴 할인']){
+    const text=['31일 토요일','쿠팡','coupang','(신) 쿠팡 와우 카드',chrome,'-5,500원'].join(String.fromCharCode(10));
+    const parsed=vm.runInContext(`parseTransactions(${JSON.stringify(text)},9)`,context);
+    assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[
+      {date:'2026-10-31',name:'쿠팡',amt:5500},
+    ],`chrome banner "${chrome}" must not drop the real coupang transaction`);
+  }
+});
+
+check('card app logo-layout amount search borrows an already-confirmed day across a scrambled next-day header', () => {
+  const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
+  const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
+  vm.createContext(context); vm.runInContext(script,context);
+  // 실사용 캡처(가야포차 화면): 27일의 "고성댁" 거래 금액이 OCR 줄바꿈 순서상
+  // "다음 날(26일) 헤더" 뒤로 떠내려와 있다. day=27이 이미 확정된 뒤이므로
+  // 다음 날 헤더 한 줄만 건너뛰고 금액을 찾아야 한다(날짜는 27일 그대로 유지).
+  const text=['10월','27일 화요일','고성댁','부산 동백전 체크카드(후불)','26일 월요일','-31,000원'].join(String.fromCharCode(10));
+  const parsed=vm.runInContext(`parseTransactions(${JSON.stringify(text)},9)`,context);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[
+    {date:'2026-10-27',name:'고성댁',amt:31000},
+  ]);
+});
+
+check('card app logo-layout amount search never borrows a day when no day has been confirmed yet', () => {
+  const script=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('function parseTransactions'));
+  const context={localStorage:{getItem:()=>null,setItem(){},removeItem(){}},window:{addEventListener(){},scrollY:0,scrollTo(){}},document:{addEventListener(){},querySelector(){return null}},console,Date,Math,JSON,Number,String,Array,Object,Set,Map,RegExp,URLSearchParams,crypto:{randomUUID:()=> 'test-id'}};
+  vm.createContext(context); vm.runInContext(script,context);
+  // 아직 어떤 날짜 헤더도 거치지 않은 상태(= 접힌 "오늘" 영역처럼 날짜 텍스트 자체가 없음)에서
+  // 금액이 다음 날짜 헤더 뒤에 있다면, 날짜를 알 수 없으므로 억지로 추정해 기록하지 않고 skip한다.
+  const text=['10월','쿠팡','coupang','(신) 쿠팡 와우 카드','28일 수요일','-8,010원'].join(String.fromCharCode(10));
+  const parsed=vm.runInContext(`parseTransactions(${JSON.stringify(text)},9)`,context);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.items.map(({date,name,amt})=>({date,name,amt})))),[]);
 });
 
 check('ambiguous Kakao day-total subsets preserve semantic default selection', () => {
