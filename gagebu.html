@@ -1169,6 +1169,17 @@ function mkDate(y,m,d){
   if(dt.getFullYear()!==y||dt.getMonth()!==m-1||dt.getDate()!==d)return null;
   return `${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
 }
+// 스크린샷에는 보통 연도가 없고 "N월"만 찍혀 있어, 연도는 "현재 보고 있는 달력 탭의 연도"
+// (YEAR/defaultMonth)를 그대로 가져다 쓴다. 그런데 1월에 "작년 12월" 거래 스크린샷을
+// 가져오거나(또는 반대로 12월에 "내년 1월" 거래를 가져오는 드문 경우) 텍스트 속 월이 지금
+// 보고 있는 탭의 월과 반년 이상 떨어져 있으면, 그 사이에 연도가 바뀐 것으로 보고 보정한다.
+// 예: 2027년 1월 탭(defaultMonth=0)에서 "12월" 스크린샷 → 2026년으로 보정.
+function resolveImportYear(month,defaultMonth){
+  const diff=month-(defaultMonth+1);
+  if(diff>6)return YEAR-1;
+  if(diff<-6)return YEAR+1;
+  return YEAR;
+}
 function mkItem(date,name,amt,kind){
   const nm=(String(name||'').replace(/[|]/g,' ').replace(/\s+/g,' ').trim()||'내용 미인식').slice(0,60);
   const soft=/송금/.test(nm)&&/→/.test(nm); // 개인 송금은 지출인지 애매 → 기본 체크 해제
@@ -1485,7 +1496,7 @@ function parseCardApp(lines,defaultMonth){
     if(!amt||!day||!name){skipped++;continue;}
     // 상호명 자체에 "취소" 표시가 붙은 경우("쿠팡 쿠페이 취소")를 지출로 잘못 등록하지 않는다.
     if(/취소/.test(name)){skipped++;continue;}
-    const date=mkDate(YEAR,month,day);
+    const date=mkDate(resolveImportYear(month,defaultMonth),month,day);
     if(!date){skipped++;continue;}
     out.push(mkItem(date,name,amt,'expense'));
   }
@@ -1657,7 +1668,7 @@ function parseKakaoCalendar(lines,defaultMonth){
   if(monH)month=Number(monH.match(/(\d{1,2})월/)[1]);
   const days=[];lines.forEach((line,i)=>{const h=kakaoDayHeader(line);if(h)days.push({...h,i});});
   for(let d=0;d<days.length;d++){
-    const header=days[d],end=d+1<days.length?days[d+1].i:lines.length,date=mkDate(YEAR,month,header.day);
+    const header=days[d],end=d+1<days.length?days[d+1].i:lines.length,date=mkDate(resolveImportYear(month,defaultMonth),month,header.day);
     if(!date){skipped++;continue;}
     const dayItems=[];
     for(let i=header.i+1;i<end;i++){
@@ -1696,7 +1707,7 @@ function parseKakao(lines,defaultMonth){
     if(today&&todayDay){const total=Number(today[2].replace(/,/g,''));days.push({day:todayDay,outflow:Number.isSafeInteger(total)?total:null,i});}
   });
   for(let d=0;d<days.length;d++){
-    const header=days[d],end=d+1<days.length?days[d+1].i:lines.length,date=mkDate(YEAR,month,header.day);
+    const header=days[d],end=d+1<days.length?days[d+1].i:lines.length,date=mkDate(resolveImportYear(month,defaultMonth),month,header.day);
     if(!date){skipped++;continue;}
     const dayItems=[];let segmentStart=header.i+1;
     for(let i=header.i+1;i<end;i++){
@@ -1756,9 +1767,10 @@ function parseImportText(raw,defaultMonth){
       }
     }
     name=name.split('|')[0].replace(/[|]/g,' ').trim().slice(0,60)||'내용 미인식';
-    const validDate=new Date(YEAR,month-1,day);
+    const impYear=resolveImportYear(month,defaultMonth);
+    const validDate=new Date(impYear,month-1,day);
     if(validDate.getMonth()!==month-1||validDate.getDate()!==day){skipped++;continue;}
-    const date=`${YEAR}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
+    const date=`${impYear}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
     out.push({date,name,amt,cat:importCategory(name),kind,who:defWho,type:'기타',selected:true});
   }
   return {items:out,skipped};
