@@ -438,7 +438,7 @@ function migrateIds(){
 }
 
 const today=new Date();
-let S={month:today.getMonth(),view:'list',person:'권능',showForm:false,editId:null,addingCat:false,showIncForm:false,incEditId:null,showImport:false,importMode:'shot',importText:'',importBusy:false,importStatus:'',importItems:[],importSkipped:0,importRaw:'',visionEdit:false,prefill:null,favEdit:false,batchRows:null,selMode:false,selIds:[],smOpen:{},expOpen:null,catOpen:null,fixedEdit:false,fixedDraft:null};
+let S={month:today.getMonth(),view:'list',person:'권능',showForm:false,editId:null,addingCat:false,showIncForm:false,incEditId:null,showImport:false,importMode:'shot',importText:'',importBusy:false,importStatus:'',importItems:[],importSkipped:0,importDupRemoved:0,importRaw:'',visionEdit:false,prefill:null,favEdit:false,batchRows:null,selMode:false,selIds:[],smOpen:{},expOpen:null,catOpen:null,fixedEdit:false,fixedDraft:null};
 
 const INC_TYPES=['권능 월급','가영 월급','부수입 (권능)','부수입 (가영)','기타'];
 
@@ -1122,7 +1122,7 @@ const CAT_RULES=[
   ['쇼핑',['쿠팡','네이버','무신사','11번가','g마켓','알리','백화점','아울렛']]
 ];
 function toggleImport(){S.showImport=!S.showImport;S.showForm=false;render();}
-function clearImport(){S.showImport=false;S.importBusy=false;S.importStatus='';S.importItems=[];S.importSkipped=0;S.importText='';render();}
+function clearImport(){S.showImport=false;S.importBusy=false;S.importStatus='';S.importItems=[];S.importSkipped=0;S.importDupRemoved=0;S.importText='';render();}
 function setImportMode(m){S.importMode=m;S.importStatus='';render();}
 function setImportSelected(i,v){if(S.importItems[i]){S.importItems[i].selected=v;const el=document.querySelectorAll('.import-item')[i];if(el)el.classList.toggle('off',!v);}}
 // 등록 전 미리보기에서 값을 바로 고칠 수 있게(재렌더 없이 데이터만 갱신 → 입력 중 화면이 안 튐).
@@ -1183,13 +1183,78 @@ function cleanImportName(block){
 function isCancelled(t){return /결제\s*취소|승인\s*취소|취소\s*완료|거래\s*취소/.test(t);}
 function isNonExpense(t){return /충전|카드\s*(대금|값|결제대금)|결제\s*대금|내\s*계좌\s*이체|저축.*이체|1원\s*송금/.test(t);}
 function isJunkLine(t){return !t||/^(이벤트|결제|취소|포인트|전체|충전|사용|내역|카드만들기|페이머니|pay|잔액|승인번호|출금계좌|입금계좌|머니)$/i.test(t)||/머니\s*\+?\s*포인트/.test(t)||/^\d{4}\s*[.\-]/.test(t)||/오[전후]\s*\d/.test(t)||/^\d{1,2}:\d{2}/.test(t)||/^\d{1,2}\s*월(\s*[·・].*)?$/.test(t)||/^\d{1,2}일\s*(월|화|수|목|금|토|일)요일/.test(t);}
+// 카드사 앱 "이용내역"(토스페이먼츠/현대카드 등) 목록 전용 파서. 거래 블록은
+// "YY. MM. DD (요일)" 날짜 헤더로 시작하고, "일시불 · OO카드" 줄로 끝난다. 그 사이에
+// 상호명(두 줄로 쪼개질 수 있음)과 금액이 순서 뒤섞여 등장하며, 금액이 카드명 줄보다
+// 뒤에 오는 경우(다음 거래 블록 첫머리)도 있어 블록 경계가 아니라 "다음 날짜헤더/카드줄
+// 전까지"를 통째로 모아 그 안에서 금액 1개 + 상호명을 뽑는다.
+function parseCardStatementList(lines){
+  const out=[];let skipped=0;
+  const dateHeaderRe=/^(\d{2})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\(([월화수목금토일])\)/;
+  const cardLineRe=/(일시불|할부\s*\d*\s*개월?).*카드/;
+  // "37,350%"처럼 '원'이 '%'로 OCR 오인식되는 경우를 위한 완화된 금액 매칭(콤마 포함 3자리
+  // 이상 숫자 뒤에 원/%/기타 통화기호 1글자가 붙은 꼴). lineAmount가 못 잡을 때만 보조로 쓴다.
+  const looseAmt=l=>{const a=lineAmount(l);if(a)return a;const m=String(l).match(/(\d{1,3}(?:,\d{3})+)\s*[%원웜뭔윈]\s*$/);return m?{sign:'',amt:Number(m[1].replace(/,/g,'')),raw:m[0]}:null;};
+  const dates=[];lines.forEach((l,i)=>{const m=l.match(dateHeaderRe);if(m)dates.push({i,y:2000+Number(m[1]),m:Number(m[2]),d:Number(m[3])});});
+  if(!dates.length)return{items:[],skipped:0};
+  for(let k=0;k<dates.length;k++){
+    const start=dates[k].i+1,end=k+1<dates.length?dates[k+1].i:lines.length;
+    const date=mkDate(dates[k].y,dates[k].m,dates[k].d);
+    if(!date)continue;
+    // 이 날짜 구간을 "카드명 줄"로 거래 블록 단위로 쪼갠다. 카드명 줄 자체가 블록의 끝이며,
+    // 금액이 그 블록 안 어디(상호명 앞/중간/카드줄 뒤)에 있어도 한 거래로 묶는다.
+    let blockStart=start;
+    for(let i=start;i<end;i++){
+      const isCardLine=cardLineRe.test(lines[i]);
+      const isLastLine=i===end-1;
+      if(!isCardLine&&!isLastLine)continue;
+      let blockEnd=isCardLine?i+1:i+1; // 카드줄 바로 다음 줄(다음 블록 시작 전 금액)까지 살짝 엿본다
+      // 카드줄 다음 줄을 이 블록에 포함하는 건 "그 줄이 숫자(금액)만 있는 경우"로 한정한다.
+      // 그래야 "다음 거래의 상호명+금액이 한 줄에 같이 있는 줄"(= 다음 블록 전체)을 잘못
+      // 삼키지 않는다.
+      if(isCardLine&&i+1<end){
+        const nextLine=lines[i+1],a=looseAmt(nextLine);
+        const isAmountOnly=a&&!/[가-힣A-Za-z]/.test(nextLine.replace(a.raw,''));
+        if(isAmountOnly&&!cardLineRe.test(nextLine)&&!dateHeaderRe.test(nextLine))blockEnd=i+2;
+      }
+      const block=lines.slice(blockStart,blockEnd);
+      blockStart=blockEnd;
+      let amt=0,amtLineIdx=-1;
+      for(let bi=0;bi<block.length;bi++){const a=looseAmt(block[bi]);if(a&&a.sign!=='+'){amt=a.amt;amtLineIdx=bi;break;}}
+      if(!amt){i=blockEnd-1;continue;}
+      const nameParts=[];
+      block.forEach((l,bi)=>{
+        if(cardLineRe.test(l))return;
+        if(/^[.ㆍ·•\-]+$/.test(l.trim()))return;
+        if(isJunkLine(l))return;
+        const a=looseAmt(l);
+        if(a){
+          // "청도새마을주유소하 50,000원"처럼 상호명과 금액이 한 줄에 같이 있으면, 그 줄
+          // 전체를 버리지 말고 금액 부분만 떼어내 남은 텍스트를 상호명 후보로 쓴다.
+          const rest=l.replace(a.raw,'').trim();
+          if(rest&&/[가-힣A-Za-z]/.test(rest)&&!isJunkLine(rest))nameParts.push(rest);
+          return;
+        }
+        if(/[가-힣A-Za-z]/.test(l))nameParts.push(l);
+      });
+      const name=nameParts.join(' ').replace(/\s+/g,' ').trim();
+      if(!name){skipped++;i=blockEnd-1;continue;}
+      out.push(mkItem(date,name,amt,'expense'));
+      i=blockEnd-1;
+    }
+  }
+  return{items:out,skipped};
+}
 // 스크린샷/텍스트 → 거래 배열. 소스(토스/카카오/삼성) 자동 판별.
 function parseTransactions(raw,defaultMonth){
   const lines=String(raw||'').replace(/\r/g,'').split('\n').map(s=>s.replace(/[​ ]/g,' ').trim()).filter(Boolean);
   const all=lines.join(' ');
   if(/머니\s*\+?\s*포인트\s*결제|이벤트\s*결제|결제\s*취소/.test(all)&&/20\d{2}\s*[.\-]/.test(all))return parseSamsung(lines);
+  // 카드사 앱 "이용내역" 목록: "YY. MM. DD (요일)" 날짜 헤더 + 상호명(+금액) + "일시불·OO카드" 줄.
+  // 카드앱 달력형(parseCardApp)과 달리 요일이 날짜 뒤 괄호 안에 있고, 월별 달력 그리드가 없다.
+  if(/\d{2}\s*\.\s*\d{1,2}\s*\.\s*\d{1,2}\s*\([월화수목금토일]\)/.test(all)&&/(일시불|할부\s*\d*\s*개월?)/.test(all)&&/카드/.test(all))return parseCardStatementList(lines);
   // 카드앱(뱅크샐러드 등): "가맹점 | 카드" 줄 + "N일 요일" 헤더. 금액 위·이름 아래 구조라 전용 파서.
-  if(/(동백전\s*체크카드|BC\s*바로\s*ZONE\s*카드|현대카드\s*ZERO|토스뱅크\s*체크카드|쿠팡\s*와우\s*카드|K-?패스\(신용\))/.test(all)&&/\d{1,2}\s*일\s*(월|화|수|목|금|토|일)요일/.test(all))return parseCardApp(lines,defaultMonth);
+  if(/(동백전\s*체크카드|BC\s*바로\s*ZONE\s*카드|현대카드\s*ZERO|토스뱅크\s*체크카드|쿠팡\s*와우\s*카드|K-?패스\(신용\)|디지로카)/.test(all)&&/\d{1,2}\s*일\s*(월|화|수|목|금|토|일)요일/.test(all))return parseCardApp(lines,defaultMonth);
   // 카카오페이가 섞인 자산 달력 화면. 금액 다음에 상호명이 오는 구조라 일반 텍스트 파서보다 먼저 처리한다.
   if(/전체\s*카드/.test(all)&&/입[·・\s]*출금/.test(all)&&/\d{1,2}일\s*(월|화|수|목|금|토|일)요일/.test(all))return parseKakaoCalendar(lines,defaultMonth);
   // 카카오페이 상세내역은 월 헤더 한 줄 또는 송금 행의 '카카오페이머니' 표식으로만 판별한다.
@@ -1200,11 +1265,27 @@ function parseTransactions(raw,defaultMonth){
 // 카드앱(뱅크샐러드 등): 로고글자→금액→"가맹점 | 카드" 순. "가맹점|카드" 줄을 앵커로 삼고
 // 그 위에서 금액을 찾는다(로고·설명 줄은 건너뜀). 취소·해외캐시백은 제외.
 function cardMerchant(line){
-  let s=String(line).split('|')[0];
-  s=s.replace(/\s*(부산\s*동백전\s*체크카드.*|동백전\s*체크카드.*|BC\s*바로\s*ZONE\s*카드.*|현대카드\S*.*|토스뱅크\s*체크카드.*|K-?패스\S*.*|\(신\)\s*쿠팡\s*와우\s*카드.*|쿠팡\s*와우\s*카드.*|와우\s*카드.*|체크카드.*|신용카드.*)$/,'');
+  let s=String(line).split(/[|│ㅣ]/)[0];
+  s=s.replace(/\s*(부산\s*동백전\s*체크카드.*|동백전\s*체크카드.*|BC\s*바로\s*ZONE\s*카드.*|현대카드\S*.*|토스뱅크\s*체크카드.*|K-?패스\S*.*|\(신\)\s*쿠팡\s*와우\s*카드.*|쿠팡\s*와우\s*카드.*|와우\s*카드.*|체크카드.*|신용카드.*|디지로카.*)$/,'');
+  // "디지로카"가 OCR로 깨지는 경우("C|X|27} London" 등)가 흔한데, 카드사명 뒤에 지역명이
+  // 붙는 포맷("... London")은 비교적 안정적으로 읽히므로 이것도 카드명 꼬리표로 보고 잘라낸다.
+  s=s.replace(/\s*[|│ㅣ].*$/,'');
+  // OCR 오인식으로 상호명 앞에 붙는 짧은 깨진 머리글자(아이콘·기호가 글자로 잘못 읽힌 경우,
+  // 예: "=e . 조마루감자탕")를 떼어낸다. 뒤쪽에 한글 2자 이상 연속된 실제 상호명이 있고
+  // 그 앞부분이 6자 이내의 잡다한 기호/낱자라면 거기서부터 잘라 사용한다.
+  const km=s.match(/[가-힣]{2,}.*/);
+  if(km&&km.index<=6&&km.index>0)s=km[0];
   return s.replace(/\s+/g,' ').trim();
 }
-function isCardNameLine(l){return /(동백전|체크카드|BC\s*바로\s*ZONE|현대카드|토스뱅크\s*체크|쿠팡\s*와우\s*카드|와우\s*카드|K-?패스\(신용\))/.test(l)&&/[가-힣A-Za-z]/.test(l);}
+function isCardNameLine(l){
+  const s=String(l||'');
+  if(/(동백전|체크카드|BC\s*바로\s*ZONE|현대카드|토스뱅크\s*체크|쿠팡\s*와우\s*카드|와우\s*카드|K-?패스\(신용\)|디지로카)/.test(s)&&/[가-힣A-Za-z]/.test(s))return true;
+  // "디지로카"가 "C|X|27}" 등으로 완전히 깨진 경우를 대비: "상호명 | (깨진글자) London" 꼴에서
+  // 뒤쪽에 구분자(| 또는 한글 모음 ㅣ)가 있고 영문 지역명(카드사 뒤에 흔히 붙는 London 등)으로
+  // 끝나면 카드명 줄로 본다.
+  if(/[|│ㅣ].+\b(London|Seoul|Busan|Korea)\s*$/i.test(s))return true;
+  return false;
+}
 // 카드앱 영수증에 흔한 UI 문구(포인트·할인·할부·배너 등). 상호명 후보에서 제외한다.
 // 부분 일치가 아니라 "줄 전체가 UI 문구로만 구성됐는지"를 구조화된 패턴으로 검사해야 한다.
 // 단순 포함검사(혜택/적립/할인 등 단어 포함 여부)는 "우대정육점"·"혜택약국"·"제휴병원"처럼
@@ -1834,7 +1915,7 @@ async function readImportFiles(fileList){
       if(!ok){S.importStatus=`취소했어요. (이번 달 ${u.count}/1000장)`;render();return;}
     }
   }
-  S.showImport=true;S.importMode='shot';S.importBusy=true;S.importItems=[];S.importSkipped=0;S.importRaw='';
+  S.showImport=true;S.importMode='shot';S.importBusy=true;S.importItems=[];S.importSkipped=0;S.importDupRemoved=0;S.importRaw='';
   S.importStatus=vkey?`${files.length}장 구글 비전으로 읽는 중…`:`${files.length}장 준비 중… (첫 인식은 한글모델 다운로드로 조금 걸려요)`;render();
   try{
     let worker=null;
@@ -1869,10 +1950,27 @@ async function readImportFiles(fileList){
       const parsed=parseTransactions(text,S.month);
       S.importItems.push(...parsed.items);S.importSkipped+=parsed.skipped;
     }
+    // 겹쳐 찍은 여러 스크린샷(이전 화면이 살짝 겹치게 스크롤하며 캡처)을 한번에 올리면 같은
+    // 거래가 장마다 중복으로 잡힌다. 날짜+금액+kind가 같고 상호명이 완전히 같거나 한쪽이
+    // 다른 쪽을 포함하면(OCR 노이즈로 "조마루감자탕"↔"조마루감자탕 C"처럼 꼬리만 다른 경우)
+    // 같은 거래로 보고 더 짧고 깔끔한(접두 공백/잡음 없는) 이름 쪽만 남긴다.
+    if(files.length>1){
+      const deduped=[];
+      for(const it of S.importItems){
+        const dupIdx=deduped.findIndex(d=>d.date===it.date&&d.amt===it.amt&&d.kind===it.kind&&
+          (d.name===it.name||d.name.includes(it.name)||it.name.includes(d.name)));
+        if(dupIdx<0){deduped.push(it);continue;}
+        if(it.name.length<deduped[dupIdx].name.length)deduped[dupIdx]=it;
+      }
+      const removed=S.importItems.length-deduped.length;
+      S.importItems=deduped;
+      if(removed)S.importDupRemoved=removed;
+    }
     let near='';
     if(vkey){const u=visionUsage();if(u.count>=VISION_FREE)near=` ⚠️ 이번 달 무료 1,000장 초과(${u.count}장) — 초과분 과금 주의.`;else if(u.count>=900)near=` ⚠️ 이번 달 ${u.count}/1000장 — 무료 한도 임박.`;}
+    const dupNote=S.importDupRemoved?` 겹친 화면 중복 ${S.importDupRemoved}건은 자동으로 합쳤어요.`:'';
     S.importStatus=(S.importItems.length
-      ?`${S.importItems.length}건을 찾았어요.${S.importSkipped?` 취소·충전 등 ${S.importSkipped}건은 제외했어요.`:''} 등록 전에 수정하세요.`
+      ?`${S.importItems.length}건을 찾았어요.${S.importSkipped?` 취소·충전 등 ${S.importSkipped}건은 제외했어요.`:''}${dupNote} 등록 전에 수정하세요.`
       :'등록할 거래를 찾지 못했어요. 아래 "인식 원문 보기"를 확인해주세요.')+near;
   }catch(e){console.error(e);S.importStatus='스크린샷을 읽지 못했어요. 잠시 후 다시 시도해주세요.';}
   S.importBusy=false;render();
