@@ -1600,18 +1600,26 @@ function parseImportText(raw,defaultMonth){
   const defWho=(S.person==='전체'?'권능':S.person);
   const amountRe=/([+-]?)\s*([0-9OIl][0-9OIl,.\s]{1,14})\s*[원웜뭔윈]?\s*$/i;
   for(let i=0;i<lines.length;i++){
-    // 날짜 헤더: 금액이 없는 줄에서만 월/일 추출(한 줄에 둘 다 있어도 모두 반영).
-    // "8월 정기결제 -9,900원"처럼 금액이 있는 줄은 헤더로 오인하지 않음.
+    // 날짜 헤더: 금액이 없는 줄에서 월/일 추출(한 줄에 둘 다 있어도 모두 반영).
+    // "8월 정기결제 -9,900원"처럼 금액이 있는 줄은 헤더로 오인하지 않음(이런 줄은 날짜가
+    // 아니라 상품명 일부일 가능성이 높음).
+    // 다만 "12월 19일 화빙 -15,000원"처럼 날짜+상호명+금액이 한 줄에 다 있는 포맷은
+    // 아래에서 거래로도 처리하되, 그 줄의 날짜도 놓치지 않도록 먼저 추출해둔다.
+    const mon=lines[i].match(/(?:^|\s)(1[0-2]|0?[1-9])\s*월/);
+    const dm=lines[i].match(/(?:^|\s)(3[01]|[12]?\d)\s*일/);
     if(!amountRe.test(lines[i])){
-      const mon=lines[i].match(/(?:^|\s)(1[0-2]|0?[1-9])\s*월/);
-      const dm=lines[i].match(/(?:^|\s)(3[01]|[12]?\d)\s*일/);
       if(mon||dm){if(mon)month=Number(mon[1]);if(dm)day=Number(dm[1]);start=i+1;continue;}
+    }else if(mon||dm){
+      // 날짜와 금액이 같은 줄에 있으면 날짜만 먼저 반영하고, 이 줄은 계속 내려가 거래로도 처리한다.
+      if(mon)month=Number(mon[1]);if(dm)day=Number(dm[1]);
     }
     const am=lines[i].match(amountRe);if(!am)continue;
     const digits=am[2].replace(/[Oo]/g,'0').replace(/[Il]/g,'1').replace(/[^0-9]/g,'');
     const amt=Number(digits);if(!amt||amt<10)continue;
     // 이름: 금액과 같은 줄에서 금액 부분을 떼어 우선 사용(가맹점 … 금액 레이아웃). 없으면 이전 줄에서.
-    const sameLine=lines[i].replace(am[0],'').trim();
+    // "12월 19일 화빙 -15,000원"처럼 같은 줄 맨 앞에 날짜가 붙어있으면 상호명으로 번지지
+    // 않도록 날짜 부분도 함께 떼어낸다.
+    const sameLine=lines[i].replace(am[0],'').replace(/^\s*(?:1[0-2]|0?[1-9])\s*월\s*(?:3[01]|[12]?\d)\s*일\s*/,'').replace(/^\s*(?:3[01]|[12]?\d)\s*일\s*/,'').trim();
     const block=lines.slice(start,i);start=i+1;
     const joined=(block.join(' ')+' '+sameLine).trim();
     const financeOnly=/→/.test(joined)&&joined.split('→').every(x=>/(내\s*|은행|뱅크|카드|페이|머니|통장|계좌)/i.test(x));
